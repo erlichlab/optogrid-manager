@@ -54,6 +54,8 @@ class ZMQWebSocketBridge {
         this.zmqSubSocket = null;
         this.reqClients = new Set();
         this.subClients = new Set();
+        // A ZMQ REQ socket allows one send/receive at a time; queue overlapping requests
+        this.reqQueue = Promise.resolve();
     }
     
     async initialize() {
@@ -111,8 +113,8 @@ class ZMQWebSocketBridge {
                     message: 'Connected to OptoGrid ZMQ REQ bridge'
                 }));
                 
-                ws.on('message', async (data) => {
-                    await this.handleReqMessage(ws, data);
+                ws.on('message', (data) => {
+                    this.reqQueue = this.reqQueue.then(() => this.handleReqMessage(ws, data));
                 });
                 
                 ws.on('close', () => {
@@ -163,16 +165,18 @@ class ZMQWebSocketBridge {
                 return;
             }
             
-            console.log(`Forwarding command to ZMQ: ${command}`);
-            
+            // RT frames arrive on every key press; keep them out of the console
+            const quiet = command.startsWith('optogrid.rtParam');
+            if (!quiet) console.log(`Forwarding command to ZMQ: ${command}`);
+
             // Send to ZMQ REQ socket
             await this.zmqReqSocket.send(command);
-            
+
             // Wait for ZMQ response
             const [zmqResponse] = await this.zmqReqSocket.receive();
             const responseText = zmqResponse.toString();
-            
-            console.log(`Received from ZMQ: ${responseText}`);
+
+            if (!quiet) console.log(`Received from ZMQ: ${responseText}`);
             
             // Send response back to WebSocket client
             const response = {

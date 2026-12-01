@@ -3,12 +3,22 @@
  * Renders the brain map with LED positions and handles LED selection
  */
 class BrainMapVisualization {
-    constructor(canvasId) {
+    /**
+     * @param {string} canvasId
+     * @param {object} [options]
+     * @param {boolean} [options.interactive=true] click/drag toggles LEDs and notifies the app
+     * @param {number} [options.scale=1] display size relative to the 358x300 base map
+     */
+    constructor(canvasId, options = {}) {
         this.canvas = document.getElementById(canvasId);
         this.ctx = this.canvas.getContext('2d');
+        this.interactive = options.interactive ?? true;
+        this.displayScale = options.scale ?? 1;
         this.ledPositions = [];
         this.ledSelectionValue = 0n; // Use BigInt for uint64_t compatibility
         this.ledCheckMask = (1n << 64n) - 1n; // All intact by default (using BigInt for 64-bit)
+        this.ledLabels = null;       // Optional text per bit (e.g. keyboard keys); default is LED number
+        this.blockedMask = 0n;       // LEDs drawn with a warning outline (e.g. keys held past the limit)
         
         // LED dimensions
         this.ledWidth = 12;
@@ -35,15 +45,14 @@ class BrainMapVisualization {
     
     setupCanvas() {
         // Set up high DPI canvas
-        const rect = this.canvas.getBoundingClientRect();
-        const dpr = window.devicePixelRatio || 1;
-        
+        const dpr = (window.devicePixelRatio || 1) * this.displayScale;
+
         this.canvas.width = 358 * dpr;
         this.canvas.height = 300 * dpr;
-        
+
         this.ctx.scale(dpr, dpr);
-        this.canvas.style.width = 358 + 'px';
-        this.canvas.style.height = 300 + 'px';
+        this.canvas.style.width = 358 * this.displayScale + 'px';
+        this.canvas.style.height = 300 * this.displayScale + 'px';
         
         this.canvasWidth = 358;
         this.canvasHeight = 300;
@@ -191,6 +200,7 @@ class BrainMapVisualization {
     }
     
     setupEventListeners() {
+        if (!this.interactive) return;
         // Pointer down - start drag selection. Pointer capture keeps move/up events
         // coming to the canvas even when the cursor leaves it.
         this.canvas.addEventListener('pointerdown', (event) => {
@@ -319,6 +329,19 @@ class BrainMapVisualization {
         this.draw();
     }
     
+    // labels: array of 64 strings indexed by bit, or null to show LED numbers
+    setLedLabels(labels) {
+        this.ledLabels = labels;
+        this.draw();
+    }
+
+    // Selected (lit) and blocked (warning outline) LEDs in one redraw
+    updateLedState(selection, blocked = 0n) {
+        this.ledSelectionValue = BigInt(selection);
+        this.blockedMask = BigInt(blocked);
+        this.draw();
+    }
+
     updateLedCheckOverlay(ledCheckMask) {
         // Convert input to BigInt for proper uint64_t handling
         this.ledCheckMask = BigInt(ledCheckMask);
@@ -356,7 +379,16 @@ class BrainMapVisualization {
                 this.ctx.lineWidth = 2;
                 this.ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
             }
-            
+
+            // Warning outline (e.g. key held but over the simultaneous-LED limit)
+            if (this.blockedMask & (1n << BigInt(ledPos.bit))) {
+                this.ctx.strokeStyle = 'rgb(255, 140, 0)';
+                this.ctx.lineWidth = 3;
+                this.ctx.setLineDash([3, 2]);
+                this.ctx.strokeRect(x1 - 2, y1 - 2, x2 - x1 + 4, y2 - y1 + 4);
+                this.ctx.setLineDash([]);
+            }
+
             // Draw X overlay if LED is broken (bit is 0 in check mask)
             const ledBit = BigInt(ledPos.bit);
             const isLedBroken = (this.ledCheckMask & (1n << ledBit)) === 0n;
@@ -382,7 +414,17 @@ class BrainMapVisualization {
             const centerX = x1 + (x2 - x1) / 2;
             const centerY = y1 + (y2 - y1) / 2;
             
-            this.ctx.fillText((ledPos.bit + 1).toString(), centerX, centerY);
+            if (this.ledLabels) {
+                // Key labels must stay readable over a broken-LED X: draw them larger with a halo
+                const label = this.ledLabels[ledPos.bit] ?? '';
+                this.ctx.font = 'bold 12px Arial';
+                this.ctx.strokeStyle = 'white';
+                this.ctx.lineWidth = 3;
+                this.ctx.strokeText(label, centerX, centerY);
+                this.ctx.fillText(label, centerX, centerY);
+            } else {
+                this.ctx.fillText((ledPos.bit + 1).toString(), centerX, centerY);
+            }
         });
     }
     

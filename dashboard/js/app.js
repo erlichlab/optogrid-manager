@@ -32,7 +32,10 @@ class OptoGridApp {
         // Initialize ZMQ client 
         this.zmqClient = new ZMQClient();
         this.zmqClient.onPubMessage = this.handleZMQMessage.bind(this); // PUB/SUB messages
-        
+
+        // Real-time opto dialog (keyboard-driven stimulation)
+        this.rtOpto = new RtOptoController(this);
+
         // Sync with backend state on page load (with delay for ZMQ initialization)
         setTimeout(() => {
             this.syncWithBackendState();
@@ -48,6 +51,8 @@ class OptoGridApp {
             readButton: document.getElementById('read-button'),
             writeButton: document.getElementById('write-button'),
             triggerButton: document.getElementById('trigger-button'),
+            stopButton: document.getElementById('stop-button'),
+            rtOptoButton: document.getElementById('rt-opto-button'),
             logText: document.getElementById('log-text'),
             shamLedButton: document.getElementById('sham-led-button'),
             imuEnableButton: document.getElementById('imu-enable-button'),
@@ -91,7 +96,9 @@ class OptoGridApp {
         this.elements.readButton.addEventListener('click', () => this.readAllValues());
         this.elements.writeButton.addEventListener('click', () => this.writeValues());
         this.elements.triggerButton.addEventListener('click', () => this.sendTrigger());
-        
+        this.elements.stopButton.addEventListener('click', () => this.sendStop());
+        this.elements.rtOptoButton.addEventListener('click', () => this.rtOpto.open());
+
         // LED state buttons
         this.elements.shamLedButton.addEventListener('click', () => this.toggleShamLed());
         this.elements.imuEnableButton.addEventListener('click', () => this.toggleImuEnable());
@@ -351,6 +358,8 @@ class OptoGridApp {
         this.elements.readButton.disabled = !enabled;
         this.elements.writeButton.disabled = !enabled;
         this.elements.triggerButton.disabled = !enabled;
+        this.elements.stopButton.disabled = !enabled;
+        this.elements.rtOptoButton.disabled = !enabled;
         this.elements.shamLedButton.disabled = !enabled;
         this.elements.imuEnableButton.disabled = !enabled;
         this.elements.statusLedButton.disabled = !enabled;
@@ -519,6 +528,17 @@ class OptoGridApp {
             });
     }
     
+    sendStop() {
+        this.log('Stopping stimulation...');
+        this.zmqClient.sendRequest('optogrid.stopStim')
+            .then(response => {
+                this.log(response.includes('Opto Stopped') ? 'Stimulation stopped' : `Stop response: ${response}`);
+            })
+            .catch(error => {
+                this.log(`Stop failed: ${error}`);
+            });
+    }
+
     toggleShamLed() {
         this.shamLedState = !this.shamLedState;
         this.updateLedButtonState(this.elements.shamLedButton, this.shamLedState);

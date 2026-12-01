@@ -45,9 +45,9 @@
                     
                     <!-- Control Buttons -->
                     <div class="control-frame">
-                        <button id="read-button" class="control-button secondary" disabled>Read</button>
-                        <button id="write-button" class="control-button secondary" disabled>Write</button>
                         <button id="trigger-button" class="control-button trigger" disabled>Trigger</button>
+                        <button id="stop-button" class="control-button stop" disabled>Stop</button>
+                        <button id="rt-opto-button" class="control-button secondary" disabled>Real-time Opto</button>
                     </div>
                 </div>
                 
@@ -96,7 +96,13 @@
             <div class="bottom-section">
                 <!-- GATT Table Panel -->
                 <div class="gatt-panel">
-                    <h3>GATT Table:</h3>
+                    <div class="gatt-panel-header">
+                        <h3>GATT Table:</h3>
+                        <div class="gatt-panel-buttons">
+                            <button id="read-button" class="control-button secondary" disabled>Read</button>
+                            <button id="write-button" class="control-button secondary" disabled>Write</button>
+                        </div>
+                    </div>
                     <div class="gatt-table-container">
                         <table id="gatt-table">
                             <thead>
@@ -124,10 +130,38 @@
             </div>
         </div>
     </div>
-    
+
+    <!-- Real-time opto: opening enables RT stim, closing (button or Esc) disables it -->
+    <dialog id="rt-dialog" class="rt-dialog">
+        <div class="rt-dialog-header">
+            <h3>Real-time Opto</h3>
+            <button id="rt-close-button" class="clear-leds-button">Close (stops RT opto)</button>
+        </div>
+        <div class="rt-params">
+            <label>Amplitude (%)
+                <input id="rt-amplitude-input" type="number" min="0" max="100" step="1" value="100">
+            </label>
+            <label>Period (ms)
+                <input id="rt-period-input" type="number" min="0" max="65.535" step="0.5" value="10">
+            </label>
+            <label>Pulse width (ms)
+                <input id="rt-pulse-width-input" type="number" min="0.1" max="65.535" step="0.5" value="4">
+            </label>
+            <span id="rt-allowance" class="rt-allowance"></span>
+        </div>
+        <div id="rt-key-pad" class="rt-key-pad" tabindex="-1" autofocus>
+            <canvas id="rt-brain-map-canvas"></canvas>
+        </div>
+        <div class="rt-footer">
+            <span id="rt-active-keys" class="rt-active-keys">On: none</span>
+            <span class="rt-hint">Hold keys to stimulate (case-sensitive). Press Enter or click the map after editing a value.</span>
+        </div>
+    </dialog>
+
     <script src="js/brainMap.js"></script>
     <script src="js/imuVisualization.js"></script>
     <script src="js/zmqClient.js"></script>
+    <script src="js/rtOpto.js"></script>
     <script src="js/app.js"></script>
 </body>
 </html>

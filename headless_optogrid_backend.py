@@ -22,10 +22,30 @@ try:
 except ImportError:
     GPIO_AVAILABLE = False
 
+try:
+    from dbus_fast import BusType, Message, MessageType
+    from dbus_fast.aio import MessageBus
+    DBUS_AVAILABLE = True  # Linux/BlueZ only; installed with bleak there
+except ImportError:
+    DBUS_AVAILABLE = False
+
 GPIO_CHIP = 0  # /dev/gpiochip0 holds the header GPIOs on RPi4B
 TRIGGER_GPIO_PIN = 21  # GPIO pin to monitor for trigger input
 TRIGGER_FEEDBACK_PIN = 20  # GPIO pin to output trigger feedback pulse
 TRIGGER_POLL_INTERVAL_S = 0.0001  # Trigger input poll period; 0 = busy-spin (lowest latency, one core at 100%)
+
+# Real-time (RT) stimulation. The firmware latches the last written frame on its tick (RT_TICK_US,
+# 15 ms = the connection interval) and runs it for n_windows ticks; with nothing new it stops. While
+# LEDs are on, the backend re-sends the current frame every RT_REFRESH_S, and each frame lasts two
+# ticks longer than that. The host timer and the BLE connection events are not locked, so now and then
+# two refreshes land in one connection event and the next event carries none; the slack keeps the
+# output running across that gap. Keep RT_TICK_S equal to the firmware's RT_TICK_US.
+RT_TICK_S = 0.015
+RT_REFRESH_TICKS = 1
+RT_REFRESH_S = RT_REFRESH_TICKS * RT_TICK_S
+RT_FRAME_WINDOWS = RT_REFRESH_TICKS + 2
+RT_STIM_EN_UUID = "5678160a-5678-1234-1234-5678abcdeff0"
+RT_STIM_PARAM_UUID = "5678160b-5678-1234-1234-5678abcdeff0"
 
 # Constants and mappings
 UUID_NAME_MAP = {
@@ -57,6 +77,8 @@ UUID_NAME_MAP = {
     "56781607-5678-1234-1234-5678abcdeff0": "Ramp Up Time",
     "56781608-5678-1234-1234-5678abcdeff0": "Ramp Down Time",
     "56781609-5678-1234-1234-5678abcdeff0": "Trigger",
+    "5678160a-5678-1234-1234-5678abcdeff0": "RT Stim Enable",
+    "5678160b-5678-1234-1234-5678abcdeff0": "RT Stim Param",
 
     # IMU Characteristics
     "56781700-5678-1234-1234-5678abcdeff0": "IMU Enable",
@@ -91,6 +113,8 @@ uuid_to_type = {
     "56781607-5678-1234-1234-5678abcdeff0": "uint16",
     "56781608-5678-1234-1234-5678abcdeff0": "uint16",
     "56781609-5678-1234-1234-5678abcdeff0": "bool",
+    "5678160a-5678-1234-1234-5678abcdeff0": "bool",
+    "5678160b-5678-1234-1234-5678abcdeff0": "hex",  # rt_stim_param_t, packed by pack_rt_frame()
 
     # IMU
     "56781700-5678-1234-1234-5678abcdeff0": "bool",
@@ -154,6 +178,20 @@ def encode_value(uuid: str, value_str: str) -> bytes:
     except Exception as e:
         raise ValueError(f"Failed to encode value '{value_str}' as {type_str}: {e}")
 
+def ms_to_us_u16(ms: float) -> int:
+    """Milliseconds -> microseconds, clamped to the firmware's uint16 range"""
+    return max(0, min(0xFFFF, round(float(ms) * 1000)))
+
+def pack_rt_frame(led_selection: int, period_ms: float, pulse_width_ms: float,
+                  amplitude: int, n_windows: int = RT_FRAME_WINDOWS) -> bytes:
+    """Pack an rt_stim_param_t (14 bytes, little-endian):
+    uint64 led_selection, uint16 period_us, uint16 pulse_width_us, uint8 amplitude (%), uint8 n_windows"""
+    return struct.pack('<QHHBB', int(led_selection) & 0xFFFFFFFFFFFFFFFF, ms_to_us_u16(period_ms),
+                       ms_to_us_u16(pulse_width_ms), max(0, min(100, int(amplitude))),
+                       max(1, min(255, int(n_windows))))
+
+RT_FRAME_OFF = pack_rt_frame(0, 0, 0, 0, 1)
+
 class HeadlessOptoGridClient:
     """Headless OptoGrid BLE client controlled by ZMQ"""
     
@@ -193,6 +231,17 @@ class HeadlessOptoGridClient:
         self.trigger_uuid = "56781609-5678-1234-1234-5678abcdeff0"
         self.encoded_trigger_value = encode_value(self.trigger_uuid, "True")
         self.trigger_write_response = None  # Chosen per connection in select_trigger_write_type()
+        self.trigger_fd = None  # BlueZ AcquireWrite socket for the trigger, see acquire_trigger_write_fd()
+        self.trigger_bus = None
+
+        # Real-time stimulation state, see rt_stim_enable() / rt_stream_loop()
+        self.rt_enabled = False
+        self.rt_frame = RT_FRAME_OFF        # Current frame, re-sent while it has LEDs on
+        self.rt_frame_active = False
+        self.rt_changed = asyncio.Event()   # Set when rt_frame changes, wakes the stream loop
+        self.rt_stream_task = None
+        self.rt_fd = None                   # AcquireWrite socket for rt_stim_param
+        self.rt_bus = None
 
         # Store the main event loop
         self.loop = asyncio.get_event_loop()
@@ -299,6 +348,11 @@ class HeadlessOptoGridClient:
     def gpio_trigger_callback(self):
         """Called from the polling thread on a rising edge; logging is deferred to keep this path short"""
         if self.client and self.client.is_connected:
+            # Fast path: write the socket from this thread, no hop onto the asyncio loop
+            if self.write_trigger_fd():
+                lgpio.gpio_write(self.chip, self.pulse_pin, 1)  # Send a trigger feedback pulse
+                self.loop.call_soon_threadsafe(self.record_trigger)
+                return
             try:
                 future = asyncio.run_coroutine_threadsafe(self.do_send_trigger(), self.loop)
                 future.add_done_callback(self._on_gpio_trigger_complete)
@@ -331,6 +385,77 @@ class HeadlessOptoGridClient:
         else:
             self.logger.info("Trigger will use write-without-response")
 
+    async def acquire_write_fd(self, uuid: str, label: str):
+        """Get a socket for a write-without-response characteristic from BlueZ's AcquireWrite.
+
+        Each write to the socket is sent by bluetoothd as an ATT write command. This skips the
+        WriteValue D-Bus round trip (Python -> dbus-daemon -> bluetoothd -> reply) that bleak's
+        write_gatt_char awaits, which is a fixed few ms on the Pi. Returns (fd, bus), or
+        (None, None) if unavailable, in which case callers fall back to write_gatt_char.
+        """
+        if not DBUS_AVAILABLE:
+            return None, None
+        bus = None
+        try:
+            char = self.client.services.get_characteristic(uuid)
+            bus = await MessageBus(bus_type=BusType.SYSTEM, negotiate_unix_fd=True).connect()
+            reply = await bus.call(Message(
+                destination="org.bluez",
+                path=char.path,
+                interface="org.bluez.GattCharacteristic1",
+                member="AcquireWrite",
+                signature="a{sv}",
+                body=[{}],
+            ))
+            if reply.message_type == MessageType.ERROR:
+                raise RuntimeError(f"{reply.error_name}: {reply.body}")
+            self.logger.info(f"{label} will use AcquireWrite socket (MTU {reply.body[1]})")
+            return reply.unix_fds[0], bus
+        except Exception as e:
+            self.logger.warning(f"AcquireWrite for {label} failed, using write_gatt_char: {e}")
+            if bus:
+                bus.disconnect()
+            return None, None
+
+    @staticmethod
+    def close_fd(fd):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    async def acquire_trigger_write_fd(self):
+        """Use an AcquireWrite socket for the trigger when it supports write-without-response"""
+        await self.release_trigger_write_fd()
+        if self.trigger_write_response is not False:
+            return
+        self.trigger_fd, self.trigger_bus = await self.acquire_write_fd(self.trigger_uuid, "Trigger")
+
+    async def release_trigger_write_fd(self):
+        """Close the trigger socket and its D-Bus connection"""
+        self.close_trigger_fd()
+        if self.trigger_bus:
+            self.trigger_bus.disconnect()
+            self.trigger_bus = None
+
+    def close_trigger_fd(self):
+        fd, self.trigger_fd = self.trigger_fd, None  # Clear first so the poll thread stops using it
+        self.close_fd(fd)
+
+    def write_trigger_fd(self, value: bytes = None) -> bool:
+        """Write the trigger (default: start) on the AcquireWrite socket; False if there is none or it failed"""
+        fd = self.trigger_fd
+        if fd is None:
+            return False
+        try:
+            os.write(fd, self.encoded_trigger_value if value is None else value)
+            return True
+        except OSError as e:
+            self.logger.warning(f"Trigger socket write failed, falling back to write_gatt_char: {e}")
+            self.close_trigger_fd()
+            return False
+
     def signal_handler(self, signum, frame):
         """Handle shutdown signals"""
         self.logger.info(f"Received signal {signum}, shutting down...")
@@ -346,12 +471,14 @@ class HeadlessOptoGridClient:
                 # Non-blocking receive with timeout
                 try:
                     message = self.zmq_socket.recv_string(zmq.NOBLOCK)
-                    self.logger.info(f"Received ZMQ command: {message}")
+                    if not message.startswith("optogrid.rtParam"):  # One per key press in RT mode
+                        self.logger.info(f"Received ZMQ command: {message}")
                     response = await self.handle_command(message)
                     self.zmq_socket.send_string(response)
                 except zmq.Again:
-                    # No message available, sleep briefly
-                    await asyncio.sleep(0.01)
+                    # No message available, sleep briefly. In RT mode every key press is a command,
+                    # so poll faster to keep the added latency to ~1 ms.
+                    await asyncio.sleep(0.001 if self.rt_enabled else 0.01)
                     continue
                     
             except Exception as e:
@@ -367,9 +494,20 @@ class HeadlessOptoGridClient:
     async def handle_command(self, message: str) -> str:
         """Handle incoming ZMQ commands"""
         try:
-            if "optogrid.trigger" in message:
+            # Most frequent command in RT mode, so checked first
+            if "optogrid.rtParam" in message:
+                return self.rt_set_param(message.split('=', 1)[1])
+
+            elif "optogrid.rtStim" in message:
+                enable = int(message.split('=', 1)[1].strip())
+                return await (self.rt_stim_enable() if enable else self.rt_stim_disable())
+
+            elif "optogrid.stopStim" in message:
+                return await self.stop_stimulation()
+
+            elif "optogrid.trigger" in message:
                 return await self.send_trigger()
-            
+
             elif "optogrid.scan" in message:
                 return await self.scan_devices()
             
@@ -449,6 +587,9 @@ class HeadlessOptoGridClient:
             elif "optogrid.program" in message:
                 # Expect program data in the next message
                 self.zmq_socket.send_string("Ready for program data")
+                if self.rt_enabled:
+                    self.zmq_socket.recv_string()  # Keep the REQ/REP exchange in step
+                    return "Programming refused: real-time stim mode is enabled"
                 program_data = self.zmq_socket.recv_string()
                 return await self.program_device(eval(program_data))
             
@@ -525,6 +666,8 @@ class HeadlessOptoGridClient:
         """Connect to specified BLE device by UUID/address or name"""
         try:
             # Disconnect existing connection
+            await self.rt_teardown()
+            await self.release_trigger_write_fd()
             if self.client and self.client.is_connected:
                 await self.client.disconnect()
                 self.client = None
@@ -550,6 +693,7 @@ class HeadlessOptoGridClient:
                 # Setup notifications
                 await self.setup_notifications()
                 self.select_trigger_write_type()
+                await self.acquire_trigger_write_fd()
                 
                 # For direct connection, we don't have device name initially
                 # Try to read device name from GATT characteristic
@@ -590,6 +734,7 @@ class HeadlessOptoGridClient:
                 # Setup notifications
                 await self.setup_notifications()
                 self.select_trigger_write_type()
+                await self.acquire_trigger_write_fd()
                 
                 # Load magnetometer calibration
                 self.load_magnetometer_calibration(matching_device.name)
@@ -757,6 +902,10 @@ class HeadlessOptoGridClient:
     def on_disconnect_callback(self, client):
         """Handle unexpected disconnections"""
         self.logger.warning(f"BLE device disconnected unexpectedly at sample {self.imu_counter}")
+        self.close_trigger_fd()
+        # The firmware disables RT stim on disconnect; stop streaming here too
+        if self.rt_enabled:
+            self.loop.create_task(self.rt_teardown())
         
         # Flush any remaining IMU data
         if self.imu_data_buffer:
@@ -1115,19 +1264,156 @@ class HeadlessOptoGridClient:
         """Send trigger command"""
         if not self.client or not self.client.is_connected:
             return "Not connected to device"
-            
+        if self.rt_enabled:
+            return "Trigger ignored: real-time stim mode is enabled"
+
         try:
             await self.do_send_trigger()
             return "Opto Triggered"
         except Exception as e:
             return f"Trigger failed: {str(e)}"
 
+    async def stop_stimulation(self) -> str:
+        """Stop the running stimulation now by writing 0 to the trigger characteristic.
+
+        The firmware ignores it when nothing is running. In RT mode it drops the current frame but RT
+        stays enabled, so the backend's frame is cleared too (otherwise the next refresh restarts it).
+        """
+        if not self.client or not self.client.is_connected:
+            return "Not connected to device"
+        try:
+            if self.rt_enabled:
+                self.rt_frame, self.rt_frame_active = RT_FRAME_OFF, False
+                self.rt_changed.set()
+            value = encode_value(self.trigger_uuid, "False")
+            if not self.write_trigger_fd(value):
+                await self.client.write_gatt_char(self.trigger_uuid, value,
+                                                  response=self.trigger_write_response)
+            self.logger.info("Sent opto stop")
+            return "Opto Stopped"
+        except Exception as e:
+            self.logger.error(f"Stop failed: {e}")
+            return f"Stop failed: {str(e)}"
+
+    async def rt_stim_enable(self) -> str:
+        """Enable real-time stimulation and start streaming frames (all-off until rt_set_param)"""
+        if not self.client or not self.client.is_connected:
+            return "Not connected to device"
+        if self.rt_enabled:
+            return "RT stim enabled"
+        try:
+            await self.client.write_gatt_char(RT_STIM_EN_UUID, b'\x01', response=True)
+            self.rt_fd, self.rt_bus = await self.acquire_write_fd(RT_STIM_PARAM_UUID, "RT stim param")
+            self.rt_frame, self.rt_frame_active = RT_FRAME_OFF, False
+            self.rt_enabled = True
+            self.rt_stream_task = asyncio.create_task(self.rt_stream_loop())
+            self.logger.info(f"RT stim enabled: refresh every {RT_REFRESH_S * 1000:.1f} ms, "
+                             f"frames last {RT_FRAME_WINDOWS} x {RT_TICK_S * 1000:.1f} ms windows")
+            return "RT stim enabled"
+        except Exception as e:
+            await self.rt_teardown()
+            self.logger.error(f"RT stim enable failed: {e}")
+            return f"RT stim enable failed: {str(e)}"
+
+    async def rt_stim_disable(self) -> str:
+        """Stop streaming and disable real-time stimulation on the device (stops any output)"""
+        await self.rt_teardown()
+        if not self.client or not self.client.is_connected:
+            return "Not connected to device"
+        try:
+            await self.client.write_gatt_char(RT_STIM_EN_UUID, b'\x00', response=True)
+            self.logger.info("RT stim disabled")
+            return "RT stim disabled"
+        except Exception as e:
+            self.logger.error(f"RT stim disable failed: {e}")
+            return f"RT stim disable failed: {str(e)}"
+
+    async def rt_teardown(self):
+        """Stop the stream loop and release the RT socket, without talking to the device"""
+        self.rt_enabled = False
+        self.rt_frame, self.rt_frame_active = RT_FRAME_OFF, False
+        self.rt_changed.set()  # Wake the stream loop so it sees rt_enabled == False
+        task, self.rt_stream_task = self.rt_stream_task, None
+        if task:
+            try:
+                await task
+            except Exception:
+                pass
+        fd, self.rt_fd = self.rt_fd, None
+        self.close_fd(fd)
+        if self.rt_bus:
+            self.rt_bus.disconnect()
+            self.rt_bus = None
+
+    def rt_set_param(self, params: str) -> str:
+        """Set the RT frame from "led_selection, period_ms, pulse_width_ms, amplitude".
+
+        Only stores the frame and wakes the stream loop, so the reply goes back at once; the loop
+        writes it to the device straight away. led_selection 0 (or amplitude/pulse width 0) = all off.
+        """
+        if not self.rt_enabled:
+            return "ERROR: real-time stim mode is not enabled"
+        try:
+            led_str, period_str, pw_str, amp_str = [p.strip() for p in params.split(',')]
+            led_selection = int(led_str, 16) if led_str.lower().startswith('0x') else int(led_str)
+            amplitude = int(float(amp_str))
+            frame = pack_rt_frame(led_selection, float(period_str), float(pw_str), amplitude)
+        except Exception as e:
+            return f"ERROR: Invalid rtParam '{params.strip()}': {e}"
+        self.rt_frame = frame
+        self.rt_frame_active = led_selection != 0 and amplitude > 0 and ms_to_us_u16(pw_str) > 0
+        self.rt_changed.set()
+        return "RT param set"
+
+    async def rt_stream_loop(self):
+        """Write the current frame whenever it changes, and every RT_REFRESH_S while it has LEDs on.
+
+        An all-off frame is written once: the firmware stops the output at its next tick and then
+        stays idle without further writes.
+        """
+        loop = asyncio.get_running_loop()
+        next_refresh = loop.time()
+        try:
+            while self.rt_enabled:
+                self.rt_changed.clear()
+                frame, active = self.rt_frame, self.rt_frame_active
+                await self.write_rt_frame(frame)
+                # Fixed schedule (not "sleep after each write") so refreshes average exactly one per tick
+                now = loop.time()
+                next_refresh = max(next_refresh + RT_REFRESH_S, now)
+                try:
+                    await asyncio.wait_for(self.rt_changed.wait(), (next_refresh - now) if active else None)
+                except asyncio.TimeoutError:
+                    pass
+                if self.rt_changed.is_set():
+                    next_refresh = loop.time()  # A change restarts the schedule from its own write
+        except Exception as e:
+            self.logger.error(f"RT stream stopped: {e}")
+
+    async def write_rt_frame(self, frame: bytes):
+        """Send one rt_stim_param frame (write-without-response)"""
+        fd = self.rt_fd
+        if fd is not None:
+            try:
+                os.write(fd, frame)
+                return
+            except OSError as e:
+                self.logger.warning(f"RT socket write failed, falling back to write_gatt_char: {e}")
+                self.rt_fd = None
+                self.close_fd(fd)
+        await self.client.write_gatt_char(RT_STIM_PARAM_UUID, frame, response=False)
+
     async def do_send_trigger(self):
         """Perform the actual trigger operation"""
-        await self.client.write_gatt_char(self.trigger_uuid, self.encoded_trigger_value,
-                                          response=self.trigger_write_response)
+        if not self.write_trigger_fd():
+            await self.client.write_gatt_char(self.trigger_uuid, self.encoded_trigger_value,
+                                              response=self.trigger_write_response)
         if self.gpio_ready:
             lgpio.gpio_write(self.chip, self.pulse_pin, 1) # Send a trigger feedback pulse
+        self.record_trigger()
+
+    def record_trigger(self):
+        """Log a sent trigger, record its sync event, and end the feedback pulse"""
         self.logger.info("Sent opto trigger")
 
         # Record a sync event in IMU logging
@@ -1421,6 +1707,10 @@ class HeadlessOptoGridClient:
             self.rsync_imu_log()
             self.logger.info("IMU log file closed and rsynced")
         
+        if self.rt_enabled:
+            await self.rt_stim_disable()
+        await self.release_trigger_write_fd()
+
         # Disconnect BLE
         if self.client and self.client.is_connected:
             try:

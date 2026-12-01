@@ -101,12 +101,21 @@ body {
 }
 
 .control-button.trigger {
-    background-color: #95a5a6;
+    background-color: #5dade2;
     color: white;
 }
 
 .control-button.trigger:hover:not(:disabled) {
-    background-color: #7f8c8d;
+    background-color: #3498db;
+}
+
+.control-button.stop {
+    background-color: #c0392b;
+    color: white;
+}
+
+.control-button.stop:hover:not(:disabled) {
+    background-color: #a93226;
 }
 
 .control-button:disabled {
@@ -467,7 +476,19 @@ body {
 .gatt-panel h3 {
     font-size: 16px;
     font-weight: bold;
+}
+
+.gatt-panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     margin-bottom: 8px;
+}
+
+.gatt-panel-buttons {
+    display: flex;
+    gap: 8px;
 }
 
 .gatt-table-container {
@@ -618,4 +639,97 @@ body {
     background-color: #fff3cd;
     color: #856404;
     border: 1px solid #ffeaa7;
+}
+/* Real-time opto dialog */
+.rt-dialog {
+    margin: auto;
+    padding: 12px 16px;
+    border: none;
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+    max-width: calc(100vw - 32px);
+    max-height: calc(100vh - 32px);
+}
+
+.rt-dialog::backdrop {
+    background-color: rgba(0, 0, 0, 0.45);
+}
+
+.rt-dialog-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 10px;
+}
+
+.rt-dialog-header h3 {
+    font-size: 16px;
+}
+
+.rt-params {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    margin-bottom: 10px;
+    font-size: 13px;
+    font-weight: bold;
+}
+
+.rt-params label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.rt-params input {
+    width: 72px;
+    padding: 4px 6px;
+    border: 1px solid #ced4da;
+    border-radius: 4px;
+    font-size: 13px;
+}
+
+.rt-params input.invalid {
+    border-color: #c0392b;
+    background-color: #fdecea;
+}
+
+.rt-allowance {
+    font-weight: normal;
+    color: #2c3e50;
+}
+
+.rt-key-pad {
+    display: flex;
+    justify-content: center;
+    background-color: #ccd4d8;
+    border: 2px solid transparent;
+    border-radius: 4px;
+    outline: none;
+}
+
+/* Highlight when key presses go to stimulation (not to an input box) */
+.rt-key-pad:focus {
+    border-color: #3498db;
+}
+
+.rt-footer {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 8px;
+    font-size: 13px;
+}
+
+.rt-active-keys {
+    font-family: "Consolas", "Courier New", monospace;
+    font-weight: bold;
+    min-height: 1.2em;
+}
+
+.rt-hint {
+    color: #7f8c8d;
+    font-size: 12px;
 }
