@@ -211,6 +211,22 @@ classdef OptoGrid < handle
             end
         end
 
+        function success = stopStim(obj)
+            % Stop the running stimulation now (also clears the current real-time frame).
+            % Harmless when nothing is running.
+            obj.socket.sendmsg('optogrid.stopStim');
+            try
+                reply = obj.socket.waitformsg();
+                if contains(reply, 'Opto Stopped')
+                    success = 1;
+                else
+                    success = 0;
+                end
+            catch
+                success = 0;
+            end
+        end
+
         function [battery_voltage_mV, success, DeviceName] = readbattery(obj)
             obj.socket.sendmsg('optogrid.readbattery');
             

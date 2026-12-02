@@ -138,6 +138,17 @@ class OptoGrid:
         except Exception:
             return False
 
+    def stop_stim(self) -> bool:
+        """Stop the running stimulation now (also clears the current real-time frame).
+
+        Harmless when nothing is running.
+        """
+        try:
+            reply = self._send_and_receive("optogrid.stopStim")
+            return "Opto Stopped" in reply
+        except Exception:
+            return False
+
     def read_battery(self):
         try:
             reply = self._send_and_receive("optogrid.readbattery")
